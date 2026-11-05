@@ -67,7 +67,7 @@ function sanitizeLegacyResult(record, fallbackRisk) {
   };
 }
 
-function buildCreateDoc(user, data) {
+function buildCreateDoc(user, data, source) {
   const computed = computeRisk(data);
   const now = nowIso();
   return {
@@ -82,7 +82,7 @@ function buildCreateDoc(user, data) {
     date: now,
     createdAt: now,
     ...ownerFields(user),
-    source: sourceOf(user),
+    source: source || sourceOf(user),
     clientRequestId: null,
     legacyKey: null,
   };
@@ -102,7 +102,9 @@ async function createAssessment(user, payload = {}) {
     if (existing) return mapDoc(existing);
   }
 
-  const doc = buildCreateDoc(user, data);
+  // 账号密码登录的小程序用户，user.source 仍是 web；这里以客户端上报为准
+  const clientSource = payload.clientSource === SOURCE_MP ? SOURCE_MP : null;
+  const doc = buildCreateDoc(user, data, clientSource);
   doc.clientRequestId = clientRequestId || null;
 
   const id = await addDoc(COLLECTIONS.assessments, doc);

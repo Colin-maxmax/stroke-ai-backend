@@ -291,6 +291,25 @@ test('导入历史数据：去重、保留结果型记录', async () => {
   assert.equal(preserved.source, 'miniprogram');
 });
 
+test('小程序端提交来源标记为 miniprogram', async () => {
+  const alice = await register(aliceCredentials);
+  const user = await authenticate(alice.token);
+  const created = await createAssessment(user, {
+    clientSource: 'miniprogram',
+    data: {
+      patientName: '来源测试',
+      age: 50,
+      gender: '男',
+      workType: '私营',
+      residenceType: '城市',
+      systolicBP: 120,
+      diastolicBP: 80,
+      avgGlucoseLevel: 5.0,
+    },
+  });
+  assert.equal(created.source, 'miniprogram');
+});
+
 test('清空：普通用户只清自己，管理员需显式确认', async () => {
   const alice = await register(aliceCredentials);
   const bob = await register(bobCredentials);
