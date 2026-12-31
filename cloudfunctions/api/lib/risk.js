@@ -17,9 +17,10 @@ const MODEL_INFO = Object.freeze({
   algorithm: '随机森林',
 });
 
-const WORK_TYPE_OPTIONS = ['私营', '个体经营', '政府工作', '儿童', '从未工作'];
-const EDUCATION_OPTIONS = ['小学及以下', '初中', '高中/中专', '大专及以上'];
-const INCOME_OPTIONS = ['<2000', '2000-5000', '5000-10000', '>10000'];
+const WORK_TYPE_OPTIONS = ['农民', '工人', '公职人员', '公司职员', '医疗卫生人员', '自媒体', '自由职业者', '个体户', '退休', '其他'];
+const EDUCATION_OPTIONS = ['小学及以下', '初中', '高中/中专', '大专/本科', '硕士及以上'];
+const INCOME_OPTIONS = ['2000元以下', '2000-3999元', '4000-5999元', '6000-7999元', '8000-9999元', '10000元以上'];
+const MEDICAL_INSURANCE_OPTIONS = ['自费', '全公费', '新型农村合作医疗', '城镇职工医疗保险', '城镇居民医疗保险'];
 const SMOKING_OPTIONS = ['从未吸烟', '以前吸烟', '目前吸烟', '未知'];
 const EXERCISE_OPTIONS = ['无运动', '少量运动', '适量运动', '经常运动'];
 const DRINKING_OPTIONS = ['从不饮酒', '偶尔饮酒', '经常饮酒', '过量饮酒'];
@@ -79,12 +80,20 @@ function normalizeInput(raw = {}) {
     workType: pickString(raw.workType, WORK_TYPE_OPTIONS),
     residenceType: pickString(raw.residenceType, RESIDENCE_OPTIONS),
     hypertension: bool(raw.hypertension),
+    diabetes: bool(raw.diabetes),
+    medicalInsurance: pickString(raw.medicalInsurance, MEDICAL_INSURANCE_OPTIONS),
     education: pickString(raw.education, EDUCATION_OPTIONS, '大专及以上'),
     monthlyIncome: pickString(raw.monthlyIncome, INCOME_OPTIONS, '>10000'),
     heartDiseaseType,
+    heartDiseaseNote: raw.heartDiseaseNote == null ? '' : String(raw.heartDiseaseNote).trim().slice(0, 30),
     hyperuricemia: bool(raw.hyperuricemia),
     anemia: bool(raw.anemia),
     mentalIllness: bool(raw.mentalIllness),
+    overweight: bool(raw.overweight),
+    smoking: bool(raw.smoking),
+    lackExercise: bool(raw.lackExercise),
+    drinking: bool(raw.drinking),
+    otherFamilyHistory: bool(raw.otherFamilyHistory),
     systolicBP: num(raw.systolicBP, 0),
     diastolicBP: num(raw.diastolicBP, 0),
     avgGlucoseLevel: num(raw.avgGlucoseLevel, 0),
@@ -113,6 +122,7 @@ function computeRisk(raw = {}) {
     age,
     workType,
     hypertension,
+    diabetes,
     education,
     monthlyIncome,
     heartDiseaseType,
@@ -123,8 +133,11 @@ function computeRisk(raw = {}) {
     diastolicBP,
     avgGlucoseLevel,
     bmi,
+    overweight,
     smokingStatus,
+    smoking,
     exerciseFrequency,
+    lackExercise,
     strokeHistory,
     tiaHistory,
     strokeFamilyHistory,
@@ -142,8 +155,8 @@ function computeRisk(raw = {}) {
     if (tiaHistory) riskFactors.push('短暂性脑缺血病史');
   }
 
-  // 2. 糖尿病史（血糖≥7.0，28 分）
-  const hasDiabetes = avgGlucoseLevel >= 7.0;
+  // 2. 糖尿病史（病史或血糖≥7.0，28 分）
+  const hasDiabetes = diabetes || avgGlucoseLevel >= 7.0;
   if (hasDiabetes) {
     riskScore += 28;
     riskFactors.push('糖尿病史');
@@ -186,7 +199,7 @@ function computeRisk(raw = {}) {
   }
 
   // 9. 运动缺乏（10 分）
-  const lackOfExercise = exerciseFrequency === '无运动' ||
+  const lackOfExercise = lackExercise || exerciseFrequency === '无运动' ||
     (age > 50 && exerciseFrequency === '少量运动');
   if (lackOfExercise) {
     riskScore += 10;
@@ -200,7 +213,7 @@ function computeRisk(raw = {}) {
   }
 
   // 11. 吸烟（目前吸烟 8 分，以前吸烟 4 分）
-  if (smokingStatus === '目前吸烟') {
+  if (smoking || smokingStatus === '目前吸烟') {
     riskScore += 8;
     riskFactors.push('目前吸烟');
   } else if (smokingStatus === '以前吸烟') {
@@ -224,6 +237,9 @@ function computeRisk(raw = {}) {
       riskScore += 5;
       riskFactors.push('超重（BMI 24-27.9）');
     }
+  } else if (overweight) {
+    riskScore += 5;
+    riskFactors.push('超重或肥胖');
   }
 
   // 14. 居住地农村（4 分）
@@ -295,5 +311,6 @@ module.exports = {
     DRINKING: DRINKING_OPTIONS,
     GENDER: GENDER_OPTIONS,
     RESIDENCE: RESIDENCE_OPTIONS,
+    MEDICAL_INSURANCE: MEDICAL_INSURANCE_OPTIONS,
   },
 };

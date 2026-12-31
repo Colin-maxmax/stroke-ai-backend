@@ -11,12 +11,25 @@
  */
 
 const {
-  authenticate, register, login, wxLogin, publicUser,
+  authenticate, register, login, wxLogin, publicUser, updateProfile, ensureUserNo,
+  changePassword, listAdmins, createAdmin, setAdminDisabled,
 } = require('./lib/auth');
 const {
-  createAssessment, listAssessments, deleteAssessment,
+  createAssessment, listAssessments, deleteAssessment, deleteAssessments,
   clearAssessments, importAssessments,
 } = require('./lib/assessments');
+const { trackUsage, adminStats } = require('./lib/analytics');
+const { synthesize } = require('./lib/tts');
+const { recognize } = require('./lib/asr');
+const {
+  dailyContent, publicContents, listContents, saveContent, deleteContent, seedContents,
+} = require('./lib/contents');
+const { chat: aiChat } = require('./lib/ai');
+const { deleteAccount } = require('./lib/account');
+const {
+  sendFeedback, replyFeedback, myFeedback, threadDetail,
+  listFeedback, markFeedbackRead, deleteFeedback, feedbackUnread,
+} = require('./lib/feedback');
 const { ApiError, errors } = require('./lib/errors');
 
 const DEFAULT_ORIGINS = [
@@ -121,13 +134,21 @@ async function dispatch(action, payload, token, meta) {
       return {
         status: 'ok',
         serverTime: new Date().toISOString(),
-        build: 'env-check-1',
+        build: 'env-check-6',
         env: {
           wxAppIdPresent: !!process.env.WX_APPID,
           wxAppIdLength: (process.env.WX_APPID || '').length,
           wxSecretPresent: !!process.env.WX_SECRET,
           wxSecretLength: (process.env.WX_SECRET || '').length,
-          keys: Object.keys(process.env).filter((key) => /^(WX_|JWT_|ALLOWED_|TOKEN_|BCRYPT_)/.test(key))
+          ttsProvider: (process.env.TENCENT_SECRET_ID && process.env.TENCENT_SECRET_KEY)
+            ? 'tencent'
+            : ((process.env.TTS_APPKEY && (process.env.ALIYUN_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID))
+              ? 'aliyun'
+              : 'none'),
+          asrProvider: (process.env.TENCENT_SECRET_ID && process.env.TENCENT_SECRET_KEY)
+            ? 'tencent'
+            : 'none',
+          keys: Object.keys(process.env).filter((key) => /^(WX_|JWT_|ALLOWED_|TOKEN_|BCRYPT_|TENCENT_|ALIYUN_|TTS_|ACCESS_KEY)/.test(key))
         }
       };
 
@@ -148,17 +169,86 @@ async function dispatch(action, payload, token, meta) {
 
   switch (action) {
     case 'me':
-      return { user: publicUser(user) };
+      return { user: publicUser(await ensureUserNo(user)) };
     case 'createAssessment':
       return createAssessment(user, payload);
     case 'listAssessments':
       return listAssessments(user, payload);
     case 'deleteAssessment':
       return deleteAssessment(user, payload);
+    case 'deleteAssessments':
+      return deleteAssessments(user, payload);
     case 'clearAssessments':
       return clearAssessments(user, payload);
     case 'importAssessments':
       return importAssessments(user, payload);
+
+    // 使用统计
+    case 'trackUsage':
+      return trackUsage(user);
+    case 'adminStats':
+      return adminStats(user, payload);
+
+    // 语音播报（语音合成，返回 base64 音频）
+    case 'tts':
+      return synthesize(payload.text);
+
+    // 语音输入（一句话识别）
+    case 'asr':
+      return recognize(payload);
+
+    // 健康内容库
+    case 'dailyContent':
+      return dailyContent(user);
+    case 'publicContents':
+      return publicContents(user, payload);
+    case 'listContents':
+      return listContents(user);
+    case 'saveContent':
+      return saveContent(user, payload);
+    case 'deleteContent':
+      return deleteContent(user, payload);
+    case 'seedContents':
+      return seedContents(user);
+
+    // AI 健康助手
+    case 'aiChat':
+      return aiChat(user, payload.question, payload.history);
+
+    // 个人资料
+    case 'updateProfile':
+      return updateProfile(user, payload);
+    case 'deleteAccount':
+      return deleteAccount(user, payload);
+
+    // 管理员账号管理
+    case 'changePassword':
+      return changePassword(user, payload);
+    case 'listAdmins':
+      return listAdmins(user);
+    case 'createAdmin':
+      return createAdmin(user, payload);
+    case 'setAdminDisabled':
+      return setAdminDisabled(user, payload);
+
+    // 站内客服
+    case 'sendFeedback':
+      return sendFeedback(user, payload);
+    case 'myFeedback':
+      return myFeedback(user);
+    case 'replyFeedback':
+      return replyFeedback(user, payload);
+    case 'listFeedback':
+      return listFeedback(user);
+    case 'threadDetail':
+      return threadDetail(user, payload);
+    case 'markFeedbackRead':
+      return markFeedbackRead(user, payload);
+    case 'deleteFeedback':
+      return deleteFeedback(user, payload);
+    case 'feedbackUnread':
+      return feedbackUnread(user);
+
     default:
       throw new ApiError('UNKNOWN_ACTION', '未知的接口操作', 404);
   }

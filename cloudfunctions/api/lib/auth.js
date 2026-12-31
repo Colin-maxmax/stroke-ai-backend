@@ -11,12 +11,17 @@ const {
   setDoc,
   updateDoc,
   removeDoc,
+  query,
+  ensureCollection,
   COLLECTIONS,
 } = require('./db');
 const { ApiError, errors } = require('./errors');
 const { validateCredentials } = require('./validate');
 
-const TOKEN_TTL = process.env.TOKEN_TTL || '7d';
+// 普通用户令牌默认 6 小时，到期需重新登录
+const TOKEN_TTL = process.env.TOKEN_TTL || '6h';
+// 管理员后台令牌固定 6 小时，到期必须重新输入账号密码
+const ADMIN_TOKEN_TTL = process.env.ADMIN_TOKEN_TTL || '6h';
 const LOCK_MINUTES = 10;
 const MAX_FAILURES = 5;
 
@@ -37,11 +42,89 @@ function bcryptRounds() {
   return Number.isFinite(rounds) && rounds >= 8 && rounds <= 12 ? rounds : 10;
 }
 
+const USER_NO_COLLECTION = 'counters';
+const USER_NO_VERSION = 2;
+
+// 按注册时间重排全部用户编号（只执行一次，用于修正历史数据）
+async function renumberAll() {
+  const users = await query(COLLECTIONS.users, {}, {
+    limit: 500,
+    orderBy: 'createdAt',
+    order: 'asc',
+  });
+
+  let n = 0;
+  const assigned = {};
+  for (const item of users) {
+    n += 1;
+    try {
+      await updateDoc(COLLECTIONS.users, item._id, { userNo: n });
+    } catch (err) {
+      console.error('renumber user failed:', item._id, err.message);
+    }
+    assigned[item._id] = n;
+  }
+
+  await setDoc(USER_NO_COLLECTION, 'user_no', { value: n, version: USER_NO_VERSION });
+  return { total: n, assigned };
+}
+
+async function readCounter() {
+  await ensureCollection(USER_NO_COLLECTION);
+  let doc = await getOne(USER_NO_COLLECTION, { _id: 'user_no' });
+  if (!doc || doc.version !== USER_NO_VERSION) {
+    const result = await renumberAll();
+    doc = { value: result.total, version: USER_NO_VERSION };
+    return { doc, assigned: result.assigned };
+  }
+  return { doc, assigned: null };
+}
+
+// 给新注册用户分配编号
+async function nextUserNo() {
+  try {
+    const { doc } = await readCounter();
+    const next = (Number(doc.value) || 0) + 1;
+    await updateDoc(USER_NO_COLLECTION, 'user_no', { value: next, version: USER_NO_VERSION });
+    return next;
+  } catch (err) {
+    console.error('assign userNo failed:', err.message);
+    return 0;
+  }
+}
+
+// 老用户补号；顺带完成一次全量重排
+async function ensureUserNo(user) {
+  if (!user) return user;
+  try {
+    const { doc, assigned } = await readCounter();
+
+    if (assigned) {
+      if (assigned[user._id]) {
+        user.userNo = assigned[user._id];
+        return user;
+      }
+    } else if (user.userNo) {
+      return user;
+    }
+
+    const next = (Number(doc.value) || 0) + 1;
+    await updateDoc(USER_NO_COLLECTION, 'user_no', { value: next, version: USER_NO_VERSION });
+    await updateDoc(COLLECTIONS.users, user._id, { userNo: next });
+    user.userNo = next;
+  } catch (err) {
+    console.error('ensureUserNo failed:', err.message);
+  }
+  return user;
+}
+
 function publicUser(user) {
   return {
     id: user._id,
     username: user.username || '',
     displayName: user.displayName || user.username || '用户',
+    avatarUrl: user.avatarUrl || '',
+    userNo: user.userNo || 0,
     role: user.role === 'admin' ? 'admin' : 'user',
     source: user.source || 'web',
     createdAt: user.createdAt || null,
@@ -49,14 +132,15 @@ function publicUser(user) {
 }
 
 function signToken(user) {
+  const role = user.role === 'admin' ? 'admin' : 'user';
   return jwt.sign(
     {
       uid: user._id,
-      role: user.role === 'admin' ? 'admin' : 'user',
+      role,
       tv: user.tokenVersion || 0,
     },
     jwtSecret(),
-    { expiresIn: TOKEN_TTL }
+    { expiresIn: role === 'admin' ? ADMIN_TOKEN_TTL : TOKEN_TTL }
   );
 }
 
@@ -74,8 +158,10 @@ async function authenticate(token) {
 
   const user = await getOne(COLLECTIONS.users, { _id: payload.uid });
   if (!user) throw errors.unauthorized('账号不存在，请重新登录');
+  if (user.disabled) throw errors.unauthorized('账号已被禁用，请联系管理员');
   if ((user.tokenVersion || 0) !== (payload.tv || 0)) {
-    throw errors.unauthorized('登录状态已失效，请重新登录');
+    // 同账号在别处登录后，旧令牌立即作废
+    throw new ApiError('SESSION_REPLACED', '账号已在其他地方登录，请重新登录', 401);
   }
   return user;
 }
@@ -166,10 +252,12 @@ async function register(input = {}) {
 
   const now = new Date().toISOString();
   const passwordHash = await bcrypt.hash(password, bcryptRounds());
+  const userNo = await nextUserNo();
   const doc = {
     username,
     passwordHash,
     displayName,
+    userNo,
     role: 'user',
     source: 'web',
     tokenVersion: 0,
@@ -206,6 +294,9 @@ async function login(input = {}, meta = {}) {
     await recordFailure(ip, username);
     throw errors.unauthorized('账号或密码错误');
   }
+  if (user.disabled) {
+    throw errors.forbidden('该账号已被禁用，请联系管理员');
+  }
 
   if (user.lockUntil && Date.parse(user.lockUntil) > Date.now()) {
     throw errors.tooMany('该账号已被临时锁定，请 10 分钟后再试');
@@ -226,15 +317,28 @@ async function login(input = {}, meta = {}) {
     throw errors.unauthorized('账号或密码错误');
   }
 
+  // 老账号首次登录时补发编号
+  await ensureUserNo(user);
+
   const now = new Date().toISOString();
+  const patch = {
+    failedAttempts: 0,
+    lockUntil: null,
+    lastLoginAt: now,
+  };
+  // 管理员登录即顶掉此前的会话（单点登录）
+  if (user.role === 'admin') {
+    patch.tokenVersion = (user.tokenVersion || 0) + 1;
+  }
+
   try {
-    await updateDoc(COLLECTIONS.users, user._id, {
-      failedAttempts: 0,
-      lockUntil: null,
-      lastLoginAt: now,
-    });
+    await updateDoc(COLLECTIONS.users, user._id, patch);
+    if (patch.tokenVersion != null) user.tokenVersion = patch.tokenVersion;
   } catch (err) {
-    // ignore
+    if (user.role === 'admin') {
+      throw errors.internal('登录失败，请稍后重试');
+    }
+    // 普通用户更新失败不影响登录
   }
   await clearFailures(ip, username);
 
@@ -328,7 +432,129 @@ async function wxLogin(input = {}) {
     }
   }
 
+  await ensureUserNo(user);
+
   return { token: signToken(user), user: publicUser(user) };
+}
+
+// ---------- 个人资料 ----------
+
+async function updateProfile(user, payload = {}) {
+  const patch = {};
+
+  if (payload.displayName != null) {
+    const name = String(payload.displayName).trim().slice(0, 32);
+    if (!name) throw errors.invalid('昵称不能为空');
+    patch.displayName = name;
+  }
+
+  if (payload.avatarUrl != null) {
+    patch.avatarUrl = String(payload.avatarUrl).trim().slice(0, 300);
+  }
+
+  if (!Object.keys(patch).length) throw errors.invalid('没有需要更新的内容');
+
+  await updateDoc(COLLECTIONS.users, user._id, patch);
+  const fresh = await getOne(COLLECTIONS.users, { _id: user._id });
+  return { user: publicUser(fresh || user) };
+}
+
+// ---------- 管理员账号管理 ----------
+
+async function changePassword(user, payload = {}) {
+  const oldPassword = String(payload.oldPassword == null ? '' : payload.oldPassword);
+  const newPassword = String(payload.newPassword == null ? '' : payload.newPassword);
+  if (!oldPassword || !newPassword) throw errors.invalid('请输入原密码和新密码');
+  if (newPassword.length < 6 || newPassword.length > 64) {
+    throw errors.invalid('新密码长度需为 6-64 位');
+  }
+  if (oldPassword === newPassword) throw errors.invalid('新密码不能与原密码相同');
+
+  const fresh = await getOne(COLLECTIONS.users, { _id: user._id });
+  if (!fresh || !fresh.passwordHash) throw errors.unauthorized('该账号不支持密码登录');
+  const matched = await bcrypt.compare(oldPassword, fresh.passwordHash);
+  if (!matched) throw errors.unauthorized('原密码不正确');
+
+  await updateDoc(COLLECTIONS.users, user._id, {
+    passwordHash: await bcrypt.hash(newPassword, bcryptRounds()),
+    // 改密后旧会话立即失效，需要重新登录
+    tokenVersion: (fresh.tokenVersion || 0) + 1,
+  });
+  return { ok: true };
+}
+
+async function listAdmins(user) {
+  if (!isAdmin(user)) throw errors.forbidden('需要管理员权限');
+  const items = await query(COLLECTIONS.users, { role: 'admin' }, {
+    limit: 100,
+    orderBy: 'createdAt',
+    order: 'asc',
+  });
+  return {
+    items: items.map((item) => ({
+      id: item._id,
+      username: item.username || '',
+      displayName: item.displayName || item.username || '',
+      createdAt: item.createdAt || null,
+      lastLoginAt: item.lastLoginAt || null,
+      disabled: !!item.disabled,
+      self: item._id === user._id,
+    })),
+  };
+}
+
+async function createAdmin(user, payload = {}) {
+  if (!isAdmin(user)) throw errors.forbidden('需要管理员权限');
+  const { username, password, displayName } = validateCredentials(payload);
+
+  const existing = await getOne(COLLECTIONS.users, { username });
+  if (existing) throw errors.conflict('该账号已存在，请换一个账号');
+
+  const now = new Date().toISOString();
+  const doc = {
+    username,
+    passwordHash: await bcrypt.hash(password, bcryptRounds()),
+    displayName,
+    userNo: await nextUserNo(),
+    role: 'admin',
+    source: 'web',
+    tokenVersion: 0,
+    failedAttempts: 0,
+    lockUntil: null,
+    disabled: false,
+    createdAt: now,
+    lastLoginAt: null,
+  };
+
+  let id;
+  try {
+    id = await addDoc(COLLECTIONS.users, doc);
+  } catch (err) {
+    if (/duplicate|exist|E11000/i.test(err.message || '')) {
+      throw errors.conflict('该账号已存在，请换一个账号');
+    }
+    throw err;
+  }
+  return { user: publicUser({ _id: id, ...doc }) };
+}
+
+async function setAdminDisabled(user, payload = {}) {
+  if (!isAdmin(user)) throw errors.forbidden('需要管理员权限');
+  const id = payload.id == null ? '' : String(payload.id);
+  const disabled = !!payload.disabled;
+  if (!id) throw errors.invalid('缺少账号 ID');
+  if (id === user._id && disabled) throw errors.invalid('不能禁用当前登录的账号');
+
+  const target = await getOne(COLLECTIONS.users, { _id: id });
+  if (!target) throw errors.notFound('账号不存在');
+  if (target.role !== 'admin') throw errors.invalid('该账号不是管理员');
+
+  await updateDoc(COLLECTIONS.users, id, {
+    disabled,
+    // 禁用时让已登录的会话立即失效
+    tokenVersion: disabled ? (target.tokenVersion || 0) + 1 : (target.tokenVersion || 0),
+  });
+  return { ok: true };
 }
 
 module.exports = {
@@ -338,4 +564,10 @@ module.exports = {
   register,
   login,
   wxLogin,
+  updateProfile,
+  ensureUserNo,
+  changePassword,
+  listAdmins,
+  createAdmin,
+  setAdminDisabled,
 };
